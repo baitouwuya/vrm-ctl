@@ -36,7 +36,11 @@ pub struct SliderEntry {
 }
 
 fn read_path_key_str(a: &Il2CppApi, obj: *mut Il2CppObject) -> Option<String> {
-    if obj.is_null() {
+    read_path_key_str_inner(a, obj, 0)
+}
+
+fn read_path_key_str_inner(a: &Il2CppApi, obj: *mut Il2CppObject, depth: u8) -> Option<String> {
+    if obj.is_null() || depth > 4 {
         return None;
     }
     if a.obj_full_name(obj) == "System.String" {
@@ -53,6 +57,22 @@ fn read_path_key_str(a: &Il2CppApi, obj: *mut Il2CppObject) -> Option<String> {
         if let Some(k) = a.read_string(ks).filter(|s| !s.is_empty()) {
             return Some(k);
         }
+    }
+    // TemplateContentPathBase<T> (e.g. TemplateBlendShapeTransformPath) stores
+    // `templatePath` + `editableElementPath` and does not override `ToString()`.
+    let tpl = a
+        .get_field_ptr(obj, "templatePath")
+        .ok()
+        .and_then(|p| read_path_key_str_inner(a, p, depth + 1));
+    let elem = a
+        .get_field_ptr(obj, "editableElementPath")
+        .ok()
+        .and_then(|p| read_path_key_str_inner(a, p, depth + 1));
+    match (tpl, elem) {
+        (Some(t), Some(e)) => return Some(format!("{t}/{e}")),
+        (Some(t), None) => return Some(t),
+        (None, Some(e)) => return Some(e),
+        (None, None) => {}
     }
     a.get_string(obj, "ToString")
         .ok()
@@ -114,10 +134,10 @@ fn canonical_key_of(a: &Il2CppApi, vm: *mut Il2CppObject) -> String {
             unsafe { (a.field_get_value)(vm, f, &mut fptr as *mut _ as *mut c_void) };
             if fptr.is_null() {
                 parts.push(String::new());
-            } else if a.obj_full_name(fptr) == "System.String" {
-                parts.push(a.read_string(fptr).unwrap_or_default());
-            } else if let Ok(Some(ts)) = a.get_string(fptr, "ToString") {
-                parts.push(ts);
+            } else if let Some(k) = read_path_key_str(a, fptr) {
+                parts.push(k);
+            } else {
+                parts.push(String::new());
             }
         }
     }
@@ -150,6 +170,49 @@ fn try_extract_en_label(a: &Il2CppApi, vm: *mut Il2CppObject) -> Option<String> 
     None
 }
 
+fn collect_clothing_instance_params(
+    a: &Il2CppApi,
+    inst: *mut Il2CppObject,
+) -> Result<Vec<*mut Il2CppObject>> {
+    // VRoid Studio >= 2.17.0: InstanceItemViewModel groups sliders into `Sections`
+    // (`ParameterSectionViewModel`), each exposing `Parameters`.
+    if a.has_method(inst, "get_Sections", 0) {
+        let sections = a.enumerate(a.get_obj(inst, "Sections")?)?;
+        let mut params = Vec::new();
+        for sec in sections {
+            if sec.is_null() {
+                continue;
+            }
+            if a.has_method(sec, "get_Parameters", 0) {
+                params.extend(a.enumerate(a.get_obj(sec, "Parameters")?)?);
+            }
+        }
+        if !params.is_empty()
+            || (!a.has_method(inst, "get_BlendShapeParameters", 0)
+                && !a.has_method(inst, "get_Parameters", 0))
+        {
+            return Ok(params);
+        }
+    }
+
+    // Legacy VRoid Studio (< 2.17.0): InstanceItemViewModel exposes flat `BlendShapeParameters`.
+    if a.has_method(inst, "get_BlendShapeParameters", 0) {
+        let params_col = a.get_obj(inst, "BlendShapeParameters")?;
+        return a.enumerate(params_col);
+    }
+
+    // Fallback if a version exposes flat `Parameters` directly on the instance.
+    if a.has_method(inst, "get_Parameters", 0) {
+        let params_col = a.get_obj(inst, "Parameters")?;
+        return a.enumerate(params_col);
+    }
+
+    bail!(
+        "METHOD_NOT_FOUND: {} exposes neither get_Sections, get_BlendShapeParameters, nor get_Parameters",
+        a.obj_full_name(inst)
+    )
+}
+
 pub fn collect_slider_entries(
     a: &Il2CppApi,
     m: &LiveModel,
@@ -165,6 +228,9 @@ pub fn collect_slider_entries(
                     continue;
                 }
                 let info = a.get_field_ptr(inst, "transferableGroupInfo")?;
+                if info.is_null() {
+                    continue;
+                }
                 let group_id = a.get_string(info, "Id")?.unwrap_or_default();
                 let group_type = a.get_string(info, "Type")?.unwrap_or_default();
                 let cat_short = group_type
@@ -172,8 +238,8 @@ pub fn collect_slider_entries(
                     .next()
                     .unwrap_or(&group_type)
                     .to_string();
-                let params_col = a.get_obj(inst, "BlendShapeParameters")?;
-                for (i, p) in a.enumerate(params_col)?.into_iter().enumerate() {
+                let raw_params = collect_clothing_instance_params(a, inst)?;
+                for (i, p) in raw_params.into_iter().enumerate() {
                     if p.is_null() {
                         continue;
                     }
@@ -181,13 +247,15 @@ pub fn collect_slider_entries(
                     if !ALLOWED_MORPH_VMS.contains(&vm_type.as_str()) {
                         continue;
                     }
-                    out.push(build_slider_entry(
+                    let mut entry = build_slider_entry(
                         a,
                         p,
                         format!("clothing/{group_id}/{i:03}"),
                         cat_short.clone(),
                         group_type.clone(),
-                    )?);
+                    )?;
+                    entry.canonical = format!("{group_id}|{}", entry.canonical);
+                    out.push(entry);
                 }
             }
         }
