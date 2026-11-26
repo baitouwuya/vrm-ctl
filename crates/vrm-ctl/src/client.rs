@@ -1,30 +1,17 @@
-use anyhow::{anyhow, bail, Context, Result};
+use crate::platform;
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use vrm_protocol::{
     session_dir, session_file_for_pid, BridgeSessionInfo, RpcRequest, RpcResponse,
     DEFAULT_BRIDGE_PORT, PROTOCOL_VERSION,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
-    MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
-};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::System::Memory::{
-    VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
-};
-use windows_sys::Win32::System::Threading::{
-    CreateProcessW, CreateRemoteThread, OpenProcess, TerminateProcess, WaitForSingleObject,
-    CREATE_NEW_PROCESS_GROUP, PROCESS_CREATE_THREAD, PROCESS_INFORMATION,
-    PROCESS_QUERY_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ,
-    PROCESS_VM_WRITE, STARTUPINFOW,
-};
+
+pub use crate::platform::{find_bridge_dll, find_vroid_exe, find_vroid_pids, launch_vroid_process};
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -138,7 +125,7 @@ impl BridgeClient {
                     bail!("QUIT_NOT_EXITED: VRoid Studio did not exit after quit RPC (pid={pid})");
                 }
 
-                terminate_pid_and_wait(pid)?;
+                platform::terminate_pid_and_wait(pid)?;
                 remove_stale_session_file(pid);
                 Ok(json!({
                     "quitting": true,
@@ -151,9 +138,9 @@ impl BridgeClient {
             Err(err) if !discard => Err(err),
             Err(err) => {
                 let bridge_error = err.to_string();
-                let was_running = is_vroid_pid_running(pid);
+                let was_running = platform::is_vroid_pid_running(pid);
                 if was_running {
-                    terminate_pid_and_wait(pid)?;
+                    platform::terminate_pid_and_wait(pid)?;
                 }
                 remove_stale_session_file(pid);
                 let mut result = json!({
@@ -203,20 +190,9 @@ fn bridge_timeout_detail(pid: u32) -> String {
     }
 }
 
-fn is_vroid_pid_running(pid: u32) -> bool {
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        CloseHandle(handle);
-        true
-    }
-}
-
 fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
-    while is_vroid_pid_running(pid) {
+    while platform::is_vroid_pid_running(pid) {
         if Instant::now() >= deadline {
             return false;
         }
@@ -225,27 +201,8 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     true
 }
 
-fn terminate_pid_and_wait(pid: u32) -> Result<()> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if handle.is_null() {
-            bail!("PROCESS_TERMINATE_FAILED: OpenProcess(pid={pid}) failed");
-        }
-        let ok = TerminateProcess(handle, 1);
-        CloseHandle(handle);
-        if ok == 0 {
-            bail!("PROCESS_TERMINATE_FAILED: TerminateProcess(pid={pid}) failed");
-        }
-    }
-
-    if !wait_for_pid_exit(pid, Duration::from_secs(5)) {
-        bail!("PROCESS_TERMINATE_TIMEOUT: VRoid Studio pid={pid} remained alive after fallback termination");
-    }
-    Ok(())
-}
-
 fn remove_stale_session_file(pid: u32) {
-    if !is_vroid_pid_running(pid) {
+    if !platform::is_vroid_pid_running(pid) {
         let _ = std::fs::remove_file(session_file_for_pid(pid));
     }
 }
@@ -261,254 +218,13 @@ fn enrich_quit_result(result: &mut Value, pid: u32, terminated_by_fallback: bool
     }
 }
 
-pub fn find_vroid_exe() -> Result<PathBuf> {
-    if let Ok(env_path) = std::env::var("VROID_STUDIO_EXE") {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-
-    // Check %LOCALAPPDATA%\Programs\VRoidStudio\<ver>\VRoidStudio.exe
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(&local_app)
-            .join("Programs")
-            .join("VRoidStudio");
-        if base.is_dir() {
-            let direct = base.join("VRoidStudio.exe");
-            if direct.is_file() {
-                return Ok(direct);
-            }
-            if let Ok(entries) = std::fs::read_dir(&base) {
-                let mut candidates: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path().join("VRoidStudio.exe"))
-                    .filter(|p| p.is_file())
-                    .collect();
-                candidates.sort();
-                if let Some(best) = candidates.pop() {
-                    return Ok(best);
-                }
-            }
-        }
-    }
-
-    for candidate in [
-        r"C:\Program Files (x86)\Steam\steamapps\common\VRoid Studio\VRoidStudio.exe",
-        r"C:\Program Files\VRoidStudio\VRoidStudio.exe",
-    ] {
-        let p = PathBuf::from(candidate);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-
-    bail!(
-        "VRoidStudio.exe not found. VRoid Studio is not bundled with vrm-ctl — please download and install VRoid Studio from https://vroid.com/studio (or Steam), or set the VROID_STUDIO_EXE environment variable to its executable path."
-    )
-}
-
-pub fn find_bridge_dll() -> Result<PathBuf> {
-    if let Ok(env_dll) = std::env::var("VRM_BRIDGE_DLL") {
-        let p = PathBuf::from(env_dll);
-        if p.is_file() {
-            return Ok(std::fs::canonicalize(&p).unwrap_or(p));
-        }
-    }
-    let exe = std::env::current_exe()?;
-    if let Some(dir) = exe.parent() {
-        let candidate = dir.join("vrm_bridge.dll");
-        if candidate.is_file() {
-            let abs = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-            let clean = PathBuf::from(abs.to_string_lossy().trim_start_matches(r"\\?\"));
-            return Ok(clean);
-        }
-    }
-    bail!("vrm_bridge.dll not found next to vrm-ctl.exe (build workspace with `cargo build --release`)")
-}
-
-pub fn find_vroid_pids() -> Vec<u32> {
-    let mut pids = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return pids;
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut entry) != 0 {
-            loop {
-                let nul = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
-                if name.eq_ignore_ascii_case("VRoidStudio.exe") {
-                    pids.push(entry.th32ProcessID);
-                }
-                if Process32NextW(snap, &mut entry) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-    }
-    pids
-}
-
-fn is_module_loaded_in_pid(pid: u32, module_name_substr: &str) -> bool {
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return false;
-        }
-        let mut me: MODULEENTRY32W = std::mem::zeroed();
-        me.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
-        let mut found = false;
-        if Module32FirstW(snap, &mut me) != 0 {
-            loop {
-                let nul = me
-                    .szModule
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(me.szModule.len());
-                let mname = String::from_utf16_lossy(&me.szModule[..nul]);
-                if mname
-                    .to_ascii_lowercase()
-                    .contains(&module_name_substr.to_ascii_lowercase())
-                {
-                    found = true;
-                    break;
-                }
-                if Module32NextW(snap, &mut me) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-        found
-    }
-}
-
-pub fn inject_dll(pid: u32, dll_path: &Path) -> Result<()> {
-    if is_module_loaded_in_pid(pid, "vrm_bridge") {
-        return Ok(());
-    }
-    // Stage a per-PID copy under %LOCALAPPDATA%\vrm-ctl\runtime\ so target\release\vrm_bridge.dll
-    // is never file-locked by a running VRoidStudio.exe during rebuilds!
-    let rt_dir = vrm_protocol::session_dir().join("runtime");
-    let _ = std::fs::create_dir_all(&rt_dir);
-    let live_pids = find_vroid_pids();
-    if let Ok(entries) = std::fs::read_dir(&rt_dir) {
-        for ent in entries.flatten() {
-            let fname = ent.file_name().to_string_lossy().into_owned();
-            if let Some(num_s) = fname
-                .strip_prefix("vrm_bridge_")
-                .and_then(|s| s.strip_suffix(".dll"))
-            {
-                if let Ok(old_pid) = num_s.parse::<u32>() {
-                    if !live_pids.contains(&old_pid) {
-                        let _ = std::fs::remove_file(ent.path());
-                        let _ = std::fs::remove_file(vrm_protocol::session_file_for_pid(old_pid));
-                    }
-                }
-            }
-        }
-    }
-    let staged_path = rt_dir.join(format!("vrm_bridge_{pid}.dll"));
-    let load_target = if std::fs::copy(dll_path, &staged_path).is_ok() {
-        staged_path
-    } else {
-        dll_path.to_path_buf()
-    };
-
-    let wide_path: Vec<u16> = load_target
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let byte_len = wide_path.len() * 2;
-
-    unsafe {
-        let hproc = OpenProcess(
-            PROCESS_CREATE_THREAD
-                | PROCESS_QUERY_INFORMATION
-                | PROCESS_VM_OPERATION
-                | PROCESS_VM_WRITE
-                | PROCESS_VM_READ,
-            0,
-            pid,
-        );
-        if hproc.is_null() {
-            bail!(
-                "OpenProcess(pid={pid}) failed (if VRoid Studio runs as Administrator, run vrm-ctl with matching privileges)"
-            );
-        }
-
-        let remote_mem = VirtualAllocEx(
-            hproc,
-            std::ptr::null(),
-            byte_len,
-            MEM_COMMIT | MEM_RESERVE,
-            PAGE_READWRITE,
-        );
-        if remote_mem.is_null() {
-            CloseHandle(hproc);
-            bail!("VirtualAllocEx failed in target process {pid}");
-        }
-
-        let mut written = 0usize;
-        let ok_write = WriteProcessMemory(
-            hproc,
-            remote_mem,
-            wide_path.as_ptr() as *const _,
-            byte_len,
-            &mut written,
-        );
-        if ok_write == 0 || written != byte_len {
-            VirtualFreeEx(hproc, remote_mem, 0, MEM_RELEASE);
-            CloseHandle(hproc);
-            bail!("WriteProcessMemory failed in target process {pid}");
-        }
-
-        let k32_wide: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
-        let h_k32 = GetModuleHandleW(k32_wide.as_ptr());
-        let load_lib_addr = GetProcAddress(h_k32, b"LoadLibraryW\0".as_ptr())
-            .ok_or_else(|| anyhow!("GetProcAddress(LoadLibraryW) failed"))?;
-
-        let start_routine: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
-            std::mem::transmute(load_lib_addr);
-        let hthread = CreateRemoteThread(
-            hproc,
-            std::ptr::null(),
-            0,
-            Some(start_routine),
-            remote_mem,
-            0,
-            std::ptr::null_mut(),
-        );
-        if hthread.is_null() {
-            VirtualFreeEx(hproc, remote_mem, 0, MEM_RELEASE);
-            CloseHandle(hproc);
-            bail!("CreateRemoteThread(LoadLibraryW) failed for process {pid}");
-        }
-
-        WaitForSingleObject(hthread, 15_000);
-        CloseHandle(hthread);
-        VirtualFreeEx(hproc, remote_mem, 0, MEM_RELEASE);
-        CloseHandle(hproc);
-    }
-    Ok(())
-}
-
 fn warn_if_protocol_mismatch(pid: u32, observed: Option<&str>) {
+    let lib = platform::bridge_artifact_name();
     match observed {
         Some(ver) if ver == PROTOCOL_VERSION => {}
         Some(ver) => {
             eprintln!(
-                "Warning: VRoid Studio PID {pid} is running bridge protocol '{ver}', but vrm-ctl expects '{PROTOCOL_VERSION}'. Restart VRoid Studio to load the updated vrm_bridge.dll."
+                "Warning: VRoid Studio PID {pid} is running bridge protocol '{ver}', but vrm-ctl expects '{PROTOCOL_VERSION}'. Restart VRoid Studio to load the updated {lib}."
             );
         }
         None => {
@@ -531,23 +247,37 @@ pub fn inspect_local_environment() -> Value {
                 .ok()
                 .and_then(|b| serde_json::from_slice::<BridgeSessionInfo>(&b).ok());
             match info {
-                Some(s) => json!({
-                    "pid": pid,
-                    "port": s.port,
-                    "protocol_version": s.protocol_version,
-                    "protocol_compatible": s.protocol_version == PROTOCOL_VERSION,
-                    "dll_path": s.dll_path,
-                    "session_file": sf.display().to_string(),
-                }),
-                None => json!({
-                    "pid": pid,
-                    "attached": false,
-                    "session_file": sf.display().to_string(),
-                }),
+                Some(s) => {
+                    let mut entry = json!({
+                        "pid": pid,
+                        "attached": true,
+                        "port": s.port,
+                        "protocol_version": s.protocol_version,
+                        "protocol_compatible": s.protocol_version == PROTOCOL_VERSION,
+                        "dll_path": s.dll_path,
+                        "session_file": sf.display().to_string(),
+                    });
+                    #[cfg(target_os = "macos")]
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("staged".into(), json!(platform::is_pid_staged(pid)));
+                    }
+                    entry
+                }
+                None => {
+                    let mut entry = json!({
+                        "pid": pid,
+                        "attached": false,
+                        "session_file": sf.display().to_string(),
+                    });
+                    platform::enrich_unattached_session(pid, &mut entry);
+                    entry
+                }
             }
         })
         .collect();
     let mut report = json!({
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
         "cli_version": env!("CARGO_PKG_VERSION"),
         "cli_protocol_version": PROTOCOL_VERSION,
         "vroid_installed": exe.is_some(),
@@ -556,15 +286,14 @@ pub fn inspect_local_environment() -> Value {
         "running_pids": pids,
         "sessions": sessions,
     });
+    platform::enrich_local_environment(&mut report);
     if report["vroid_installed"] == json!(false) {
-        report["install_hint"] = json!(
-            "VRoid Studio is not bundled. Download and install VRoid Studio from https://vroid.com/studio (or Steam), or set VROID_STUDIO_EXE."
-        );
+        report["install_hint"] = json!(platform::install_hint());
     }
     report
 }
 
-fn try_connect_existing(pid: u32) -> Option<BridgeClient> {
+pub fn try_connect_existing(pid: u32) -> Option<BridgeClient> {
     let sess_file = session_file_for_pid(pid);
     if let Ok(bytes) = std::fs::read(&sess_file) {
         if let Ok(info) = serde_json::from_slice::<BridgeSessionInfo>(&bytes) {
@@ -592,7 +321,7 @@ fn try_connect_existing(pid: u32) -> Option<BridgeClient> {
         }
     }
     // Fallback port scan in case session file wasn't flushed yet
-    for port in DEFAULT_BRIDGE_PORT..(DEFAULT_BRIDGE_PORT + 8) {
+    for port in DEFAULT_BRIDGE_PORT..(DEFAULT_BRIDGE_PORT + 32) {
         if let Ok(mut client) = BridgeClient::connect_to_port(pid, port, Duration::from_millis(120))
         {
             if let Ok(pong) = client.call("ping", json!({})) {
@@ -611,49 +340,55 @@ fn try_connect_existing(pid: u32) -> Option<BridgeClient> {
     None
 }
 
-pub fn launch_vroid_process(exe_override: Option<&Path>) -> Result<u32> {
-    let exe = match exe_override {
-        Some(p) => p.to_path_buf(),
-        None => find_vroid_exe()?,
-    };
-    let work_dir = exe
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    // Use CreateProcessW with bInheritHandles = 0 (FALSE) so VRoidStudio.exe never
-    // inherits parent stdout/stderr pipes from MCP hosts or subprocess.run(capture_output=True)!
-    let cmd_wide: Vec<u16> = format!("\"{}\"\0", exe.display()).encode_utf16().collect();
-    let mut cmd_buf = cmd_wide;
-    let dir_wide: Vec<u16> = format!("{}\0", work_dir.display()).encode_utf16().collect();
-
-    unsafe {
-        let mut si: STARTUPINFOW = std::mem::zeroed();
-        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-
-        let ok = CreateProcessW(
-            std::ptr::null(),
-            cmd_buf.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0, // bInheritHandles = FALSE
-            CREATE_NEW_PROCESS_GROUP,
-            std::ptr::null(),
-            dir_wide.as_ptr(),
-            &si,
-            &mut pi,
-        );
-        if ok == 0 {
-            bail!("CreateProcessW failed to launch '{}'", exe.display());
+fn wait_until_bridge_ready(mut client: BridgeClient) -> BridgeClient {
+    let ready_deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if let Ok(st) = client.call("status", json!({})) {
+            let reason = st.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            if !reason.starts_with("NOT_READY:") {
+                return client;
+            }
         }
-        let pid = pi.dwProcessId;
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        Ok(pid)
+        if Instant::now() >= ready_deadline {
+            return client;
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
+/// On macOS, inspect if VRoid Studio is running ONLY as unmodified signed instance(s) without a bridge.
+#[cfg(target_os = "macos")]
+pub fn unbridged_running_status_report(pids: &[u32]) -> Option<Value> {
+    if pids.is_empty() {
+        return None;
+    }
+    if pids
+        .iter()
+        .any(|&pid| platform::is_pid_staged(pid) || try_connect_existing(pid).is_some())
+    {
+        return None;
+    }
+    let exe = find_vroid_exe().ok().map(|p| p.display().to_string());
+    Some(json!({
+        "running": true,
+        "attached": false,
+        "connected": false,
+        "unbridged_pids": pids,
+        "vroid_exe": exe,
+        "platform": std::env::consts::OS,
+        "cli_version": env!("CARGO_PKG_VERSION"),
+        "cli_protocol_version": PROTOCOL_VERSION,
+        "reason": "UNBRIDGED_VROID_RUNNING",
+        "hint": "VRoid Studio is running without the vrm-ctl bridge (launched outside vrm-ctl; macOS Hardened Runtime/Sandbox prevents attaching to an already-running signed app). Quit it and run `vrm-ctl launch`, or run `vrm-ctl launch --new-instance`."
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn unbridged_running_status_report(_pids: &[u32]) -> Option<Value> {
+    None
+}
+
+#[cfg(windows)]
 pub fn ensure_connected(target_pid: Option<u32>, auto_launch: bool) -> Result<BridgeClient> {
     let pid = if let Some(p) = target_pid {
         p
@@ -677,7 +412,7 @@ pub fn ensure_connected(target_pid: Option<u32>, auto_launch: bool) -> Result<Br
 
     // Wait until GameAssembly.dll is loaded in target process before injecting
     let wait_ga_deadline = Instant::now() + Duration::from_secs(45);
-    while !is_module_loaded_in_pid(pid, "GameAssembly.dll") {
+    while !platform::is_module_loaded_in_pid(pid, "GameAssembly.dll") {
         if Instant::now() >= wait_ga_deadline {
             bail!(
                 "Timed out waiting for VRoidStudio.exe (pid={pid}) to load GameAssembly.dll{}",
@@ -688,26 +423,12 @@ pub fn ensure_connected(target_pid: Option<u32>, auto_launch: bool) -> Result<Br
     }
 
     let dll_path = find_bridge_dll()?;
-    inject_dll(pid, &dll_path)?;
+    platform::inject_dll(pid, &dll_path)?;
 
     let connect_deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(client) = try_connect_existing(pid) {
-            // Also wait until MainViewModel is ready if newly launched
-            let ready_deadline = Instant::now() + Duration::from_secs(45);
-            let mut client = client;
-            loop {
-                if let Ok(st) = client.call("status", json!({})) {
-                    let reason = st.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-                    if !reason.starts_with("NOT_READY:") {
-                        return Ok(client);
-                    }
-                }
-                if Instant::now() >= ready_deadline {
-                    return Ok(client);
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
+            return Ok(wait_until_bridge_ready(client));
         }
         if Instant::now() >= connect_deadline {
             bail!(
@@ -717,6 +438,71 @@ pub fn ensure_connected(target_pid: Option<u32>, auto_launch: bool) -> Result<Br
         }
         std::thread::sleep(Duration::from_millis(150));
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ensure_connected(target_pid: Option<u32>, auto_launch: bool) -> Result<BridgeClient> {
+    let pid = if let Some(p) = target_pid {
+        if let Some(client) = try_connect_existing(p) {
+            return Ok(client);
+        }
+        if !platform::is_vroid_pid_running(p) {
+            bail!("VRoid Studio process pid={p} is not running");
+        }
+        if !platform::is_pid_staged(p) {
+            return Err(platform::unbridged_vroid_error(&[p]));
+        }
+        p
+    } else {
+        let pids = find_vroid_pids();
+        if pids.is_empty() {
+            if !auto_launch {
+                bail!(
+                    "VRoid Studio is not running. Start it with `vrm-ctl launch` (or pass `--auto-launch`)."
+                );
+            }
+            launch_vroid_process(None)?
+        } else {
+            // 1. Prefer any PID that already has a live bridge (staged PIDs are sorted first)
+            for &p in &pids {
+                if let Some(client) = try_connect_existing(p) {
+                    return Ok(client);
+                }
+            }
+            // 2. Otherwise prefer a staged PID still booting up
+            if let Some(&staged_pid) = pids.iter().find(|&&p| platform::is_pid_staged(p)) {
+                staged_pid
+            } else {
+                // 3. Only unmodified signed VRoid Studio instance(s) running -> fail fast
+                return Err(platform::unbridged_vroid_error(&pids));
+            }
+        }
+    };
+
+    let connect_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(client) = try_connect_existing(pid) {
+            return Ok(wait_until_bridge_ready(client));
+        }
+        if !platform::is_vroid_pid_running(pid) {
+            bail!(
+                "VRoid Studio (pid={pid}) exited before libvrm_bridge.dylib came online{}",
+                bridge_timeout_detail(pid)
+            );
+        }
+        if Instant::now() >= connect_deadline {
+            bail!(
+                "Launched VRoid Studio (pid={pid}) with DYLD_INSERT_LIBRARIES, but libvrm_bridge.dylib did not come online within 60s{}",
+                bridge_timeout_detail(pid)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn ensure_connected(_target_pid: Option<u32>, _auto_launch: bool) -> Result<BridgeClient> {
+    bail!("Unsupported OS: vrm-ctl currently supports Windows and macOS")
 }
 
 #[cfg(test)]

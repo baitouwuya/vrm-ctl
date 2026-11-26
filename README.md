@@ -5,14 +5,16 @@
 通过 **CLI 命令行** 与 **MCP Server（stdio）** 驱动用户本机已安装的 **VRoid Studio** 桌面客户端，完成角色塑形、预设缩略图速览、配色与内存级贴图/材质编辑、发型/配饰调整、正交三视图对齐复核、`.vroid` 保存与 `.vrm`（VRM 1.0 / 0.x）导出的本地自动化控制程序。
 
 > **前置要求与免责声明（Prerequisites & Disclaimer）**
+> - **支持平台**：Windows 10/11（x86_64）与 macOS（Apple Silicon `arm64` / `x86_64`）。
 > - **非官方项目**：`vrm-ctl` 为独立开发的第三方本地互操作工具，与 **pixiv Inc.**（VRoid / VRoid Studio）及 **VRM Consortium**（VRM）均无任何官方关联、授权、赞助或背书。
-> - **必须自行下载安装 VRoid Studio**：本仓库**不包含、不打包、也不再分发** VRoid Studio 的任何可执行文件、3D 模型、贴图、预设素材或本地化词条表。使用前请自行前往官方渠道（[VRoid 官网](https://vroid.com/studio) 或 Steam）下载并安装 VRoid Studio；如安装在非默认目录，可通过环境变量 `VROID_STUDIO_EXE` 指定 `VRoidStudio.exe` 路径。
+> - **必须自行下载安装 VRoid Studio**：本仓库**不包含、不打包、也不再分发** VRoid Studio 的任何可执行文件、3D 模型、贴图、预设素材或本地化词条表。使用前请自行前往官方渠道（[VRoid 官网](https://vroid.com/studio) 或 Steam）下载并安装 VRoid Studio；如安装在非默认目录，Windows 可通过 `VROID_STUDIO_EXE` 指定 `VRoidStudio.exe` 路径，macOS 可通过 `VROID_STUDIO_APP`（或 `VROID_STUDIO_EXE`）指定 `VRoidStudio.app` 路径。
 > - **本地合规边界**：仅面向用户本机合法安装客户端的自动化辅助，不修改 VRoid Studio 安装目录中的任何文件，不绕过任何付费墙或 DRM 机制；使用者需自行评估并遵守目标软件的使用条款与当地法律法规。如权利人认为本仓库存在任何不妥，请通过 GitHub 联系维护者，我们将第一时间核查并处理。
 
 ## 核心架构与特性
 
 - **进程内 IL2CPP 原生桥接（零键鼠模拟、零窗口遮挡干扰、编译零锁死）**：
-  - `vrm-ctl` 在注入前自动将 `vrm_bridge.dll` 按 PID 暂存至 `%LOCALAPPDATA%\vrm-ctl\runtime\vrm_bridge_<pid>.dll`，因此即使 VRoid Studio 正在运行，`target\release\vrm_bridge.dll` 也绝不会被进程锁死，随时可重新编译。
+  - **Windows**：注入前自动将 `vrm_bridge.dll` 按 PID 暂存至 `%LOCALAPPDATA%\vrm-ctl\runtime\vrm_bridge_<pid>.dll`，因此即使 VRoid Studio 正在运行，`target\release\vrm_bridge.dll` 也绝不会被进程锁死，随时可重新编译。
+  - **macOS**：启动时通过 APFS 写时复制（`cp -cR`，失败回退 `cp -R`）将原始 `VRoidStudio.app` 缓存暂存至 `~/Library/Application Support/vrm-ctl/runtime/VRoidStudio.app`（按版本与元数据缓存，绝不修改原始 `.app`），移除隔离属性并仅对主包执行 ad-hoc 签名（`codesign --force --sign -`，保持 `GameAssembly.dylib` 与 `data.unity3d` CoW 共享），再通过 `DYLD_INSERT_LIBRARIES` 加载暂存的 `libvrm_bridge.dylib` 启动；若用户外部手动启动了未桥接的原版签名客户端，`doctor` / `status` 会给出明确诊断（请退出后执行 `vrm-ctl launch`，或使用 `vrm-ctl launch --new-instance`）。
   - **不修改 VRoid Studio 安装目录**，无需手动安装 BepInEx、Python、Frida 或 Node.js。
   - 自动开启后台运行（`RunInBackgroundUtil` + `Application.runInBackground = true`），CLI 与 MCP 均支持多实例隔离（`--new-instance` / `new_instance` 与 `--pid` / `pid`），并内置 `doctor` 协议版本与 IL2CPP 符号体检。
 - **单一可执行文件双接口（CLI + MCP）**：
@@ -35,28 +37,46 @@ vrm-ctl/
 ├── NOTICE                      # 商标免责与第三方架构参考声明
 └── crates/
     ├── vrm-protocol/           # 本地桥接协议 (v0.3.0)、色彩解析、键名可读化与临时路径识别
-    ├── vrm-bridge/             # vrm_bridge.dll：IL2CPP 反射、主线程调度、分域 ops (state/params/presets/colors/textures/hair_acc/render)
-    └── vrm-ctl/                # vrm-ctl.exe：cli / main / client / mcp / review / spec (workflow/audit/vrm_glb/textures)
+    ├── vrm-bridge/             # vrm_bridge.dll / libvrm_bridge.dylib：IL2CPP 反射、主线程调度、分域 ops
+    └── vrm-ctl/                # vrm-ctl CLI & MCP：cli / main / client / platform (windows/macos) / mcp / review / spec
 ```
 
-> 可选扩展：如需自定义的预设描述或参数别名映射，可在 `%LOCALAPPDATA%\vrm-ctl\assets\` 下自行放置 `preset_labels.json` / `i18n_en.json`，或通过环境变量 `VRM_CTL_PRESET_LABELS_JSON` / `VRM_CTL_I18N_JSON` 指定路径；默认无需任何外部词表即可正常运行。
+> 可选扩展：如需自定义的预设描述或参数别名映射，可在 Windows `%LOCALAPPDATA%\vrm-ctl\assets\` 或 macOS `~/Library/Application Support/vrm-ctl/assets/` 下自行放置 `preset_labels.json` / `i18n_en.json`，或通过环境变量 `VRM_CTL_PRESET_LABELS_JSON` / `VRM_CTL_I18N_JSON` 指定路径；默认无需任何外部词表即可正常运行。
 
 ## 编译与测试
 
-```powershell
+```bash
 cargo test
 cargo build --release
 ```
 
-产物位于 `target\release\vrm-ctl.exe` 与 `target\release\vrm_bridge.dll`（两者保持在同一目录即可自动发现）。运行 `vrm-ctl doctor` 可检查本机 VRoid Studio 安装状态与依赖环境。
+- **Windows**：产物位于 `target\release\vrm-ctl.exe` 与 `target\release\vrm_bridge.dll`（同一目录自动发现，或用 `VRM_BRIDGE_DLL` 指定）。
+- **macOS**：产物位于 `target/release/vrm-ctl` 与 `target/release/libvrm_bridge.dylib`（同一目录自动发现，或用 `VRM_BRIDGE_DYLIB` 指定）。macOS 自动搜索 `/Applications/VRoidStudio.app`、`~/Applications/VRoidStudio.app` 及 Steam 目录，也可用 `VROID_STUDIO_APP` 覆盖。
+
+运行 `vrm-ctl doctor` 可检查本机 VRoid Studio 安装状态、桥接库与依赖环境。
 
 ## MCP 客户端接入配置
+
+Windows 示例：
 
 ```json
 {
   "mcpServers": {
     "vrm-ctl": {
       "command": "<path-to-vrm-ctl>\\target\\release\\vrm-ctl.exe",
+      "args": ["mcp", "--auto-launch"]
+    }
+  }
+}
+```
+
+macOS 示例：
+
+```json
+{
+  "mcpServers": {
+    "vrm-ctl": {
+      "command": "<path-to-vrm-ctl>/target/release/vrm-ctl",
       "args": ["mcp", "--auto-launch"]
     }
   }
