@@ -64,9 +64,46 @@ impl RpcResponse {
 }
 
 pub fn session_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local).join("vrm-ctl")
-    } else {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("vrm-ctl");
+            }
+        }
+        std::env::temp_dir().join("vrm-ctl")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("vrm-ctl");
+            }
+        }
+        std::env::temp_dir().join("vrm-ctl")
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("vrm-ctl");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".local")
+                    .join("share")
+                    .join("vrm-ctl");
+            }
+        }
         std::env::temp_dir().join("vrm-ctl")
     }
 }
@@ -293,6 +330,7 @@ pub fn is_ephemeral_path(path: &str) -> bool {
         || norm.contains("\\scratch\\")
         || norm.contains("\\staging\\")
         || norm.contains("\\appdata\\local\\temp\\")
+        || norm.contains("\\var\\folders\\")
 }
 
 #[cfg(test)]
@@ -330,8 +368,18 @@ mod tests {
         assert!(is_ephemeral_path(
             r"C:\Users\example\Temp\job\stage1.vroid"
         ));
+        assert!(is_ephemeral_path(
+            "/var/folders/ab/cdef1234/T/vrm-test/stage1.vroid"
+        ));
+        assert!(is_ephemeral_path(
+            "/private/var/folders/ab/cdef1234/T/stage1.vroid"
+        ));
+        assert!(is_ephemeral_path("/tmp/stage1.vroid"));
         assert!(!is_ephemeral_path(
             r"C:\Users\example\Models\character_final.vroid"
+        ));
+        assert!(!is_ephemeral_path(
+            "/Users/example/Models/character_final.vroid"
         ));
     }
 }

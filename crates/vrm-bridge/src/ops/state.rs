@@ -12,6 +12,8 @@ static BG_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static LAST_ENGINE_PTR: AtomicU64 = AtomicU64::new(0);
 static LAST_SAVED_PATH: Mutex<String> = Mutex::new(String::new());
+static VROID_PERSISTENT_DATA_DIR: std::sync::OnceLock<std::path::PathBuf> =
+    std::sync::OnceLock::new();
 
 pub struct LiveModel {
     pub avatar_editor: *mut Il2CppObject,
@@ -43,6 +45,16 @@ pub fn ensure_background(a: &Il2CppApi) {
             "set_runInBackground",
             &[&mut t as *mut u8 as *mut c_void],
         );
+        if VROID_PERSISTENT_DATA_DIR.get().is_none() {
+            if let Ok(s) = a.invoke_static(app_cls, "get_persistentDataPath", &[]) {
+                if let Some(path_str) = a.read_string(s) {
+                    let trimmed = path_str.trim();
+                    if !trimmed.is_empty() {
+                        let _ = VROID_PERSISTENT_DATA_DIR.set(std::path::PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -558,14 +570,44 @@ pub fn open_start_model(params: &Value) -> Result<Value> {
     }))
 }
 
-fn vroid_local_low_dir() -> Option<std::path::PathBuf> {
-    std::env::var("USERPROFILE")
-        .ok()
-        .map(|u| Path::new(&u).join("AppData").join("LocalLow").join("pixiv").join("VRoid Studio"))
+fn vroid_data_dir() -> Option<std::path::PathBuf> {
+    if let Some(live) = VROID_PERSISTENT_DATA_DIR.get() {
+        return Some(live.clone());
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("USERPROFILE").ok().map(|u| {
+            Path::new(&u)
+                .join("AppData")
+                .join("LocalLow")
+                .join("pixiv")
+                .join("VRoid Studio")
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("HOME").ok().map(|h| {
+            Path::new(&h)
+                .join("Library")
+                .join("Application Support")
+                .join("pixiv")
+                .join("VRoid Studio")
+        })
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::env::var("HOME").ok().map(|h| {
+            Path::new(&h)
+                .join(".config")
+                .join("unity3d")
+                .join("pixiv")
+                .join("VRoid Studio")
+        })
+    }
 }
 
 fn file_access_history_path() -> Option<std::path::PathBuf> {
-    vroid_local_low_dir().map(|d| d.join("file_access_history.json"))
+    vroid_data_dir().map(|d| d.join("file_access_history.json"))
 }
 
 fn snapshot_history_file() -> Option<(std::path::PathBuf, Vec<u8>)> {
@@ -951,7 +993,7 @@ pub fn clean_recent_models(params: &Value) -> Result<Value> {
     // Also prune orphan history_temp/<dead_pid> folders
     let mut orphan_temp_dirs = 0usize;
     let my_pid = std::process::id().to_string();
-    if let Some(vdir) = vroid_local_low_dir() {
+    if let Some(vdir) = vroid_data_dir() {
         let htemp = vdir.join("history_temp");
         if let Ok(rd) = std::fs::read_dir(&htemp) {
             for ent in rd.flatten() {
@@ -1088,15 +1130,18 @@ pub fn quit_clean(params: &Value) -> Result<Value> {
         }
         Ok(json!({ "quitting": true }))
     })?;
-    let hwnd = crate::unity_hwnd();
-    if hwnd != 0 {
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                hwnd as windows_sys::Win32::Foundation::HWND,
-                windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
-                0,
-                0,
-            );
+    #[cfg(windows)]
+    {
+        let hwnd = crate::unity_hwnd();
+        if hwnd != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd as windows_sys::Win32::Foundation::HWND,
+                    windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    0,
+                    0,
+                );
+            }
         }
     }
     Ok(res)
@@ -1155,13 +1200,20 @@ pub fn doctor() -> Result<Value> {
             }));
         }
 
+        #[cfg(windows)]
+        let hwnd_hooked = crate::unity_hwnd() != 0;
+        #[cfg(not(windows))]
+        let hwnd_hooked = crate::is_main_loop_hooked();
+
         Ok(json!({
             "ok": missing_count == 0,
             "pid": std::process::id(),
+            "platform": std::env::consts::OS,
             "protocol_version": vrm_protocol::PROTOCOL_VERSION,
             "unity_version": unity_version,
             "frame": crate::frame_count(),
-            "unity_hwnd_hooked": crate::unity_hwnd() != 0,
+            "unity_hwnd_hooked": hwnd_hooked,
+            "main_loop_hooked": crate::is_main_loop_hooked(),
             "checked_count": checks.len(),
             "missing_count": missing_count,
             "symbols": symbols,

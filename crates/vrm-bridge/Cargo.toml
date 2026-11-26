@@ -15,4 +15,6 @@ png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vrm-protocol = { path = "../vrm-protocol" }
+
+[target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

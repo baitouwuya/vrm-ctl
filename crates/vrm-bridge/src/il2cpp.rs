@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::HMODULE;
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 pub type Il2CppDomain = c_void;
@@ -185,22 +187,118 @@ pub fn api() -> Result<&'static Il2CppApi> {
     API.get().ok_or_else(|| anyhow!("Failed to initialize Il2CppApi"))
 }
 
-unsafe fn get_proc<T: Copy>(hmod: HMODULE, name: &str) -> Result<T> {
+#[cfg(windows)]
+type ModuleHandle = HMODULE;
+
+#[cfg(target_os = "macos")]
+type ModuleHandle = *mut c_void;
+
+#[cfg(windows)]
+unsafe fn get_proc<T: Copy>(hmod: ModuleHandle, name: &str) -> Result<T> {
     let cstr = CString::new(name)?;
     let addr = GetProcAddress(hmod, cstr.as_ptr() as *const u8)
         .ok_or_else(|| anyhow!("Missing export {name} in GameAssembly.dll"))?;
     Ok(std::mem::transmute_copy(&addr))
 }
 
-impl Il2CppApi {
-    pub unsafe fn load() -> Result<Self> {
-        let wide: Vec<u16> = "GameAssembly.dll\0".encode_utf16().collect();
-        let hmod = GetModuleHandleW(wide.as_ptr());
-        if hmod.is_null() {
-            bail!("GameAssembly.dll is not loaded yet");
+#[cfg(target_os = "macos")]
+mod macos_dyld {
+    use std::ffi::{c_char, c_int, c_void, CStr};
+
+    pub const RTLD_NOW: c_int = 0x2;
+    pub const RTLD_NOLOAD: c_int = 0x10;
+
+    #[repr(C)]
+    pub struct DlInfo {
+        pub dli_fname: *const c_char,
+        pub dli_fbase: *mut c_void,
+        pub dli_sname: *const c_char,
+        pub dli_saddr: *mut c_void,
+    }
+
+    extern "C" {
+        pub fn _dyld_image_count() -> u32;
+        pub fn _dyld_get_image_name(image_index: u32) -> *const c_char;
+        pub fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        pub fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+    }
+
+    pub fn find_game_assembly_image() -> Option<*const c_char> {
+        unsafe {
+            let count = _dyld_image_count();
+            for i in 0..count {
+                let p = _dyld_get_image_name(i);
+                if p.is_null() {
+                    continue;
+                }
+                if let Ok(name) = CStr::from_ptr(p).to_str() {
+                    if name == "GameAssembly.dylib" || name.ends_with("/GameAssembly.dylib") {
+                        return Some(p);
+                    }
+                }
+            }
         }
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_game_assembly_loaded() -> bool {
+    macos_dyld::find_game_assembly_image().is_some()
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn get_proc<T: Copy>(hmod: ModuleHandle, name: &str) -> Result<T> {
+    let cstr = CString::new(name)?;
+    let addr = macos_dyld::dlsym(hmod, cstr.as_ptr());
+    if addr.is_null() {
+        bail!("Missing export {name} in GameAssembly.dylib");
+    }
+    Ok(std::mem::transmute_copy(&addr))
+}
+
+#[cfg(windows)]
+unsafe fn open_game_assembly() -> Result<(ModuleHandle, usize)> {
+    let wide: Vec<u16> = "GameAssembly.dll\0".encode_utf16().collect();
+    let hmod = GetModuleHandleW(wide.as_ptr());
+    if hmod.is_null() {
+        bail!("GameAssembly.dll is not loaded yet");
+    }
+    Ok((hmod, hmod as usize))
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn open_game_assembly() -> Result<(ModuleHandle, usize)> {
+    let Some(img_path) = macos_dyld::find_game_assembly_image() else {
+        bail!("GameAssembly.dylib is not loaded yet");
+    };
+    let hmod = macos_dyld::dlopen(img_path, macos_dyld::RTLD_NOLOAD | macos_dyld::RTLD_NOW);
+    if hmod.is_null() {
+        bail!("GameAssembly.dylib handle unavailable via RTLD_NOLOAD");
+    }
+    let sym = macos_dyld::dlsym(hmod, b"il2cpp_domain_get\0".as_ptr() as *const c_char);
+    if sym.is_null() {
+        bail!("Missing export il2cpp_domain_get in GameAssembly.dylib");
+    }
+    let mut info = macos_dyld::DlInfo {
+        dli_fname: ptr::null(),
+        dli_fbase: ptr::null_mut(),
+        dli_sname: ptr::null(),
+        dli_saddr: ptr::null_mut(),
+    };
+    if macos_dyld::dladdr(sym as *const c_void, &mut info) == 0 || info.dli_fbase.is_null() {
+        bail!("Failed to determine GameAssembly.dylib Mach-O base address via dladdr");
+    }
+    Ok((hmod, info.dli_fbase as usize))
+}
+
+impl Il2CppApi {
+    #[cfg(any(windows, target_os = "macos"))]
+    pub unsafe fn load() -> Result<Self> {
+        let (hmod, module_base) = open_game_assembly()?;
         Ok(Self {
-            module_base: hmod as usize,
+            module_base,
             domain_get: get_proc(hmod, "il2cpp_domain_get")?,
             domain_get_assemblies: get_proc(hmod, "il2cpp_domain_get_assemblies")?,
             assembly_get_image: get_proc(hmod, "il2cpp_assembly_get_image")?,
@@ -269,6 +367,11 @@ impl Il2CppApi {
 
             class_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub unsafe fn load() -> Result<Self> {
+        bail!("Unsupported platform for vrm-bridge IL2CPP loader")
     }
 
     pub fn ensure_thread_attached(&self) -> Result<()> {
