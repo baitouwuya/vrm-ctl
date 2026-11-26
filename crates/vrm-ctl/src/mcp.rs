@@ -48,7 +48,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "vrm_doctor",
-            "description": "Inspect local VRoid Studio environment, bridge DLL protocol compatibility, running VRoid PIDs, and live in-process IL2CPP symbol health.",
+            "description": "Inspect local VRoid Studio environment, bridge library protocol compatibility, running VRoid PIDs, and live in-process IL2CPP symbol health.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -120,7 +120,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "create_variant": { "type": "string", "enum": ["female", "male"], "description": "Optional: immediately initialize a fresh 'female' (F00) or 'male' (M00) base character." },
                     "open_path": { "type": "string", "description": "Optional: immediately open an existing .vroid file path." },
-                    "new_instance": { "type": "boolean", "default": false, "description": "Spawn a separate isolated VRoidStudio.exe instance even if one is already running." }
+                    "new_instance": { "type": "boolean", "default": false, "description": "Spawn a separate isolated VRoid Studio instance even if one is already running." }
                 }
             }
         },
@@ -589,7 +589,7 @@ pub fn tool_definitions() -> Value {
                     pmap.entry("pid".to_string()).or_insert_with(|| {
                         json!({
                             "type": "integer",
-                            "description": "Optional target VRoidStudio.exe PID for multi-instance isolation."
+                            "description": "Optional target VRoid Studio PID for multi-instance isolation."
                         })
                     });
                 }
@@ -607,14 +607,21 @@ fn execute_mcp_tool(name: &str, args: &Value, default_auto_launch: bool) -> Resu
                 .get("auto_launch")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(default_auto_launch);
-            if !auto_launch && pid.is_none() && find_vroid_pids().is_empty() {
+            let running_pids = find_vroid_pids();
+            if !auto_launch && pid.is_none() && running_pids.is_empty() {
                 return Ok(text_result(json!({
                     "running": false,
                     "connected": false,
+                    "platform": std::env::consts::OS,
                     "cli_version": SERVER_VERSION,
                     "cli_protocol_version": vrm_protocol::PROTOCOL_VERSION,
                     "hint": "VRoid Studio is not running. Call vrm_launch to start it."
                 })));
+            }
+            if !auto_launch && pid.is_none() {
+                if let Some(report) = crate::client::unbridged_running_status_report(&running_pids) {
+                    return Ok(text_result(report));
+                }
             }
             let mut client = ensure_connected(pid, auto_launch)?;
             let mut st = client.call("status", json!({}))?;

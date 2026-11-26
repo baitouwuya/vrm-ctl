@@ -3,6 +3,7 @@
 mod cli;
 mod client;
 mod mcp;
+mod platform;
 mod review;
 mod spec;
 
@@ -52,11 +53,17 @@ fn main() -> Result<()> {
                 let info = json!({
                     "running": false,
                     "vroid_exe": exe,
+                    "platform": std::env::consts::OS,
                     "cli_version": env!("CARGO_PKG_VERSION"),
                     "cli_protocol_version": vrm_protocol::PROTOCOL_VERSION,
                     "hint": "Run `vrm-ctl launch` to start VRoid Studio and attach the bridge."
                 });
                 return print_output(&info, cli.json);
+            }
+            if cli.pid.is_none() && !cli.auto_launch {
+                if let Some(report) = client::unbridged_running_status_report(&pids) {
+                    return print_output(&report, cli.json);
+                }
             }
             let mut client = ensure_connected(cli.pid, cli.auto_launch)?;
             let mut res = client.call("status", json!({}))?;
@@ -1053,14 +1060,7 @@ fn offline_clean_recents(
     remove_missing: bool,
     remove_temp: bool,
 ) -> Result<Value> {
-    let user_profile = std::env::var("USERPROFILE")
-        .map_err(|_| anyhow!("USERPROFILE environment variable not set"))?;
-    let vdir = Path::new(&user_profile)
-        .join("AppData")
-        .join("LocalLow")
-        .join("pixiv")
-        .join("VRoid Studio");
-    let hp = vdir.join("file_access_history.json");
+    let candidate_dirs = platform::offline_vroid_data_dirs()?;
     let pat_lower = pattern
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
@@ -1085,32 +1085,43 @@ fn offline_clean_recents(
 
     let mut removed = Vec::new();
     let mut kept = Vec::new();
-    if hp.is_file() {
-        let txt = std::fs::read_to_string(&hp)?;
-        let clean = txt.trim_start_matches('\u{feff}');
-        if let Ok(val) = serde_json::from_str::<Value>(clean) {
-            if let Some(arr) = val.get("Paths").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        if should_remove(s) {
-                            removed.push(s.to_string());
-                        } else {
-                            kept.push(s.to_string());
+    let mut orphan_dirs = 0usize;
+    let mut scanned_dirs = Vec::new();
+
+    for vdir in candidate_dirs {
+        if !vdir.is_dir() {
+            continue;
+        }
+        scanned_dirs.push(vdir.display().to_string());
+        let hp = vdir.join("file_access_history.json");
+        if hp.is_file() {
+            let txt = std::fs::read_to_string(&hp)?;
+            let clean = txt.trim_start_matches('\u{feff}');
+            if let Ok(val) = serde_json::from_str::<Value>(clean) {
+                if let Some(arr) = val.get("Paths").and_then(|v| v.as_array()) {
+                    let mut dir_kept = Vec::new();
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            if should_remove(s) {
+                                removed.push(s.to_string());
+                            } else {
+                                dir_kept.push(s.to_string());
+                                kept.push(s.to_string());
+                            }
                         }
                     }
+                    let out_json = serde_json::to_string(&json!({ "Paths": dir_kept }))?;
+                    std::fs::write(&hp, out_json.as_bytes())?;
                 }
-                let out_json = serde_json::to_string(&json!({ "Paths": kept }))?;
-                std::fs::write(&hp, out_json.as_bytes())?;
             }
         }
-    }
 
-    let mut orphan_dirs = 0usize;
-    let htemp = vdir.join("history_temp");
-    if let Ok(rd) = std::fs::read_dir(&htemp) {
-        for ent in rd.flatten() {
-            if ent.path().is_dir() && std::fs::remove_dir_all(ent.path()).is_ok() {
-                orphan_dirs += 1;
+        let htemp = vdir.join("history_temp");
+        if let Ok(rd) = std::fs::read_dir(&htemp) {
+            for ent in rd.flatten() {
+                if ent.path().is_dir() && std::fs::remove_dir_all(ent.path()).is_ok() {
+                    orphan_dirs += 1;
+                }
             }
         }
     }
@@ -1118,6 +1129,7 @@ fn offline_clean_recents(
     Ok(json!({
         "ok": true,
         "offline": true,
+        "scanned_dirs": scanned_dirs,
         "removed_count": removed.len(),
         "removed_paths": removed,
         "remaining_count": kept.len(),

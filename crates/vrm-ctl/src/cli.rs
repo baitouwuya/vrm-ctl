@@ -23,7 +23,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub auto_launch: bool,
 
-    /// Target a specific VRoidStudio.exe PID
+    /// Target a specific VRoid Studio PID
     #[arg(long, global = true)]
     pub pid: Option<u32>,
 
@@ -58,7 +58,7 @@ pub enum Commands {
         /// Optional: open an existing .vroid file immediately
         #[arg(long)]
         open: Option<PathBuf>,
-        /// Force launching a separate new VRoidStudio.exe process even if one is already running
+        /// Force launching a separate new VRoid Studio process even if one is already running
         #[arg(long)]
         new_instance: bool,
     },
