@@ -1,0 +1,20 @@
+[package]
+name = "vrm-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI and MCP server for controlling VRoid Studio programmatically (face sculpting, presets, textures, camera, VRM export)"
+
+[[bin]]
+name = "vrm-ctl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vrm-protocol = { path = "../vrm-protocol" }
+windows-sys.workspace = true

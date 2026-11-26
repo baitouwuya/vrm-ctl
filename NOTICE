@@ -1,0 +1,56 @@
+vrm-ctl
+Copyright 2026 baitouwuya
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Trademark, Non-Affiliation & Interoperability Notice
+================================================================================
+
+- "VRoid" and "VRoid Studio" are trademarks or registered trademarks of pixiv Inc.
+- "VRM" is a trademark or registered trademark of the VRM Consortium.
+- vrm-ctl is an independent, unofficial local interoperability tool and is NOT
+  affiliated with, sponsored by, authorized by, or endorsed by pixiv Inc. or
+  the VRM Consortium.
+- This repository does NOT bundle, modify, or redistribute any VRoid Studio
+  binaries, 3D models, textures, preset assets, or localization tables. Users
+  must independently download and install VRoid Studio from official channels
+  and are solely responsible for complying with all applicable software terms
+  of use and local laws.
+- Rights holders who have concerns regarding any part of this repository may
+  open an issue or contact the maintainer via GitHub for prompt review and
+  remediation.
+
+================================================================================
+Third-Party Architectural References (MIT License)
+================================================================================
+
+vrm-ctl was independently implemented in Rust while drawing architectural
+inspiration from the following MIT-licensed community projects (no source code
+or extracted asset tables from these projects are redistributed here):
+
+1. vroid-studio-mcp (https://github.com/brainrom/vroid-studio-mcp)
+   Copyright (c) 2026 Ilya Chelyadin and vroid-studio-mcp contributors
+
+2. VRoid-MCP (https://github.com/Karylcode/VRoid-MCP)
+   Copyright (c) 2026 Karylcode
+
+MIT License text (for upstream reference attribution):
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
